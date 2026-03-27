@@ -71,6 +71,14 @@ public class PathSegment
 
 public static class BezierMath
 {
+    private sealed class NodeSolveResult
+    {
+        public float TPrev;
+        public float TNext;
+        public PointF Center;
+        public float Error;
+    }
+
     // 兼容原始 API：保持纯 Bezier 调用方式
     public static PointF Evaluate(BezierSegment s, float t) => Evaluate(PathSegment.FromBezier(s), t);
 
@@ -184,6 +192,184 @@ public static class BezierMath
         result.AddRange(joinSegments);
         result.Add(s2Right);
         return result;
+    }
+
+    /// <summary>
+    /// 多段路径统一圆角（或平头）处理：
+    /// 1) 优先尝试用户给定半径；
+    /// 2) 若存在节点无解/相邻截断冲突，则二分半径；
+    /// 3) 返回全局可行的最大半径 effectiveRadius。
+    /// </summary>
+    public static List<PathSegment> ApplyFilletForPath(
+        IReadOnlyList<PathSegment> segments,
+        float radius,
+        JoinStyle style,
+        out float effectiveRadius,
+        bool closed = false)
+    {
+        effectiveRadius = 0f;
+        if (segments.Count == 0) return new List<PathSegment>();
+        if (segments.Count == 1 || radius <= 0f)
+        {
+            return segments.Select(Clone).ToList();
+        }
+
+        if (TryBuildPathWithRadius(segments, radius, style, closed, out var exact))
+        {
+            effectiveRadius = radius;
+            return exact;
+        }
+
+        float low = 0f, high = radius;
+        List<PathSegment> best = segments.Select(Clone).ToList();
+        for (int i = 0; i < 24; i++)
+        {
+            float mid = (low + high) * 0.5f;
+            if (mid < 0.01f) break;
+
+            if (TryBuildPathWithRadius(segments, mid, style, closed, out var candidate))
+            {
+                low = mid;
+                best = candidate;
+            }
+            else
+            {
+                high = mid;
+            }
+        }
+
+        effectiveRadius = low;
+        return best;
+    }
+
+    private static bool TryBuildPathWithRadius(
+        IReadOnlyList<PathSegment> segments,
+        float radius,
+        JoinStyle style,
+        bool closed,
+        out List<PathSegment> output)
+    {
+        output = new List<PathSegment>();
+        int segCount = segments.Count;
+        int nodeCount = closed ? segCount : segCount - 1;
+        if (nodeCount <= 0)
+        {
+            output = segments.Select(Clone).ToList();
+            return true;
+        }
+
+        var nodes = new NodeSolveResult[nodeCount];
+        for (int i = 0; i < nodeCount; i++)
+        {
+            PathSegment prev = segments[i];
+            PathSegment next = segments[(i + 1) % segCount];
+            if (!TrySolveNode(prev, next, radius, out NodeSolveResult solved))
+            {
+                return false;
+            }
+            nodes[i] = solved;
+        }
+
+        float eps = 1e-4f;
+        for (int s = 0; s < segCount; s++)
+        {
+            float start = 0f;
+            float end = 1f;
+            if (closed || s > 0)
+            {
+                int prevNode = (s - 1 + nodeCount) % nodeCount;
+                start = nodes[prevNode].TNext;
+            }
+            if (closed || s < segCount - 1)
+            {
+                int node = s % nodeCount;
+                end = nodes[node].TPrev;
+            }
+            if (end - start <= eps)
+            {
+                return false;
+            }
+        }
+
+        for (int s = 0; s < segCount; s++)
+        {
+            float start = 0f;
+            float end = 1f;
+            if (closed || s > 0)
+            {
+                int prevNode = (s - 1 + nodeCount) % nodeCount;
+                start = nodes[prevNode].TNext;
+            }
+            if (closed || s < segCount - 1)
+            {
+                int node = s % nodeCount;
+                end = nodes[node].TPrev;
+            }
+
+            output.Add(ExtractSubSegment(segments[s], start, end));
+
+            if (s < nodeCount)
+            {
+                var n = nodes[s];
+                PointF pStart = Evaluate(segments[s], n.TPrev);
+                PointF pEnd = Evaluate(segments[(s + 1) % segCount], n.TNext);
+                PointF dStart = Normalize(Derivative(segments[s], n.TPrev));
+                PointF dEnd = Normalize(Derivative(segments[(s + 1) % segCount], n.TNext));
+
+                List<PathSegment> join = style == JoinStyle.FlatCut
+                    ? BuildFlatPath(pStart, pEnd)
+                    : BuildArcPath(pStart, pEnd, n.Center, radius, dStart, dEnd);
+                output.AddRange(join);
+            }
+        }
+
+        if (closed && output.Count > 0)
+        {
+            // 闭环场景中上面循环已为每个节点追加连接段；
+            // 若需要严格闭合，可在渲染时使用 GraphicsPath.CloseFigure。
+        }
+        return true;
+    }
+
+    private static PathSegment Clone(PathSegment s) =>
+        new() { Kind = s.Kind, P0 = s.P0, P1 = s.P1, P2 = s.P2, P3 = s.P3 };
+
+    private static PathSegment ExtractSubSegment(PathSegment s, float tStart, float tEnd)
+    {
+        tStart = Clamp(tStart, 0f, 1f);
+        tEnd = Clamp(tEnd, 0f, 1f);
+        if (tEnd <= tStart) return Clone(s);
+        if (tStart <= 1e-6f && tEnd >= 1f - 1e-6f) return Clone(s);
+
+        var (_, right) = Split(s, tStart);
+        float localT = (tEnd - tStart) / (1f - tStart);
+        var (middle, _) = Split(right, localT);
+        return middle;
+    }
+
+    private static bool TrySolveNode(PathSegment seg1, PathSegment seg2, float radius, out NodeSolveResult best)
+    {
+        const float eps = 1e-4f;
+        var solutions = new List<NodeSolveResult>();
+        foreach (int side in new[] { 1, -1 })
+        {
+            if (TrySolve(seg1, seg2, radius, side, out float t1, out float t2, out PointF center, out float err))
+            {
+                if (t1 > eps && t1 < 1f - eps && t2 > eps && t2 < 1f - eps)
+                {
+                    solutions.Add(new NodeSolveResult { TPrev = t1, TNext = t2, Center = center, Error = err });
+                }
+            }
+        }
+
+        if (solutions.Count == 0)
+        {
+            best = new NodeSolveResult();
+            return false;
+        }
+
+        best = solutions.OrderBy(s => s.Error + (1f - s.TPrev) + s.TNext).First();
+        return true;
     }
 
     private static List<PathSegment> BuildFlatPath(PointF pStart, PointF pEnd)
@@ -430,7 +616,7 @@ public sealed class MainForm : Form
 
         float r = _radiusTrack.Value;
         JoinStyle style = _flatCut.Checked ? JoinStyle.FlatCut : JoinStyle.RoundFillet;
-        var filleted = BezierMath.ApplyFillet(seg1, seg2, r, style);
+        var filleted = BezierMath.ApplyFilletForPath(new List<PathSegment> { seg1, seg2 }, r, style, out float effectiveRadius, closed: false);
 
         using var grayPen = new Pen(Color.LightGray, 2);
         using var bluePen = new Pen(Color.FromArgb(40, 90, 220), 3);
@@ -448,7 +634,7 @@ public sealed class MainForm : Form
         DrawControlPolygon(e.Graphics, helperPen, seg2);
         DrawControlPoints(e.Graphics);
 
-        _info.Text = $"半径 r = {r}px   输出段数 = {filleted.Count}   模式: {seg1.Kind} + {seg2.Kind} + {style}";
+        _info.Text = $"请求半径 r = {r}px, 有效半径 = {effectiveRadius:F2}px   输出段数 = {filleted.Count}   模式: {seg1.Kind} + {seg2.Kind} + {style}";
     }
 
     private static void DrawPathSegment(Graphics g, PathSegment s, Pen pen)
