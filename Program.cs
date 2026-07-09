@@ -11,7 +11,9 @@ public enum SegmentKind
 public enum JoinStyle
 {
     RoundFillet,
-    FlatCut
+    FlatCut,
+    InnerRound,
+    InnerRightAngle
 }
 
 public class BezierSegment
@@ -184,9 +186,7 @@ public static class BezierMath
         PointF dEnd = Normalize(Derivative(seg2, best.t2));
 
         // 连接段可切换为：圆角弧线 / 平头直线
-        List<PathSegment> joinSegments = style == JoinStyle.FlatCut
-            ? BuildFlatPath(pStart, pEnd)
-            : BuildArcPath(pStart, pEnd, best.c, radius, dStart, dEnd);
+        List<PathSegment> joinSegments = BuildJoinSegments(style, pStart, pEnd, best.c, radius, dStart, dEnd);
 
         var result = new List<PathSegment> { s1Left };
         result.AddRange(joinSegments);
@@ -316,9 +316,7 @@ public static class BezierMath
                 PointF dStart = Normalize(Derivative(segments[s], n.TPrev));
                 PointF dEnd = Normalize(Derivative(segments[(s + 1) % segCount], n.TNext));
 
-                List<PathSegment> join = style == JoinStyle.FlatCut
-                    ? BuildFlatPath(pStart, pEnd)
-                    : BuildArcPath(pStart, pEnd, n.Center, radius, dStart, dEnd);
+                List<PathSegment> join = BuildJoinSegments(style, pStart, pEnd, n.Center, radius, dStart, dEnd);
                 output.AddRange(join);
             }
         }
@@ -372,10 +370,54 @@ public static class BezierMath
         return true;
     }
 
+    private static List<PathSegment> BuildJoinSegments(
+        JoinStyle style,
+        PointF pStart,
+        PointF pEnd,
+        PointF center,
+        float radius,
+        PointF dStart,
+        PointF dEnd)
+    {
+        return style switch
+        {
+            JoinStyle.FlatCut => BuildFlatPath(pStart, pEnd),
+            JoinStyle.InnerRound => BuildArcPath(pStart, pEnd, center, radius, dStart, dEnd, useOppositeSweep: true),
+            JoinStyle.InnerRightAngle => BuildInnerRightAnglePath(pStart, pEnd, center),
+            _ => BuildArcPath(pStart, pEnd, center, radius, dStart, dEnd, useOppositeSweep: false)
+        };
+    }
+
     private static List<PathSegment> BuildFlatPath(PointF pStart, PointF pEnd)
     {
         // 平头样式：直接用两个切点连线替代圆弧
         return new List<PathSegment> { PathSegment.FromLine(pStart, pEnd) };
+    }
+
+    private static List<PathSegment> BuildInnerRightAnglePath(PointF pStart, PointF pEnd, PointF centerHint)
+    {
+        // 内直角样式：
+        // 在 AB 的垂直平分线上取一个拐点 C，使 ∠ACB 为 90°（Thales 构造）
+        // 再用两段直线 A->C->B 形成“内直角”节点风格。
+        PointF a = pStart;
+        PointF b = pEnd;
+        PointF ab = Sub(b, a);
+        float len = Length(ab);
+        if (len < 1e-5f) return new List<PathSegment> { PathSegment.FromLine(a, b) };
+
+        PointF mid = Mid(a, b);
+        PointF n = Normalize(new PointF(-ab.Y, ab.X));
+        float offset = len * 0.5f;
+        PointF c1 = Add(mid, Scale(n, offset));
+        PointF c2 = Add(mid, Scale(n, -offset));
+
+        PointF corner = Length(Sub(c1, centerHint)) < Length(Sub(c2, centerHint)) ? c1 : c2;
+
+        return new List<PathSegment>
+        {
+            PathSegment.FromLine(a, corner),
+            PathSegment.FromLine(corner, b)
+        };
     }
 
     private static bool TrySolve(PathSegment seg1, PathSegment seg2, float r, int side,
@@ -456,7 +498,14 @@ public static class BezierMath
         return Sub(c1, c2);
     }
 
-    private static List<PathSegment> BuildArcPath(PointF pStart, PointF pEnd, PointF center, float radius, PointF dStart, PointF dEnd)
+    private static List<PathSegment> BuildArcPath(
+        PointF pStart,
+        PointF pEnd,
+        PointF center,
+        float radius,
+        PointF dStart,
+        PointF dEnd,
+        bool useOppositeSweep)
     {
         // 圆心 + 起止点 -> 极角，再根据切向匹配确定顺/逆时针
         float a1 = MathF.Atan2(pStart.Y - center.Y, pStart.X - center.X);
@@ -469,6 +518,10 @@ public static class BezierMath
         float scoreCw = Dot(TangentFromAngle(a1, false), dStart) + Dot(TangentFromAngle(a2, false), dEnd);
 
         float delta = scoreCcw >= scoreCw ? deltaCcw : deltaCw;
+        if (useOppositeSweep)
+        {
+            delta = delta >= 0f ? delta - 2f * MathF.PI : delta + 2f * MathF.PI;
+        }
         // 拆分为每段 <= 90°，提高圆弧三次 Bezier 近似精度
         int pieces = Math.Max(1, (int)MathF.Ceiling(MathF.Abs(delta) / (MathF.PI / 2f)));
         float step = delta / pieces;
@@ -540,7 +593,7 @@ public sealed class MainForm : Form
     private readonly Label _info = new() { Dock = DockStyle.Top, Height = 24, TextAlign = ContentAlignment.MiddleLeft };
     private readonly CheckBox _seg1Line = new() { Dock = DockStyle.Top, Height = 24, Text = "第一段为直线" };
     private readonly CheckBox _seg2Line = new() { Dock = DockStyle.Top, Height = 24, Text = "第二段为直线" };
-    private readonly CheckBox _flatCut = new() { Dock = DockStyle.Top, Height = 24, Text = "使用平头直线样式(替换圆角)" };
+    private readonly ComboBox _styleCombo = new() { Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList, Height = 26 };
 
     private readonly List<PointF> _ctrl = new();
     private int _dragIndex = -1;
@@ -564,15 +617,18 @@ public sealed class MainForm : Form
 
         Controls.Add(_canvas);
         Controls.Add(_info);
-        Controls.Add(_flatCut);
+        Controls.Add(_styleCombo);
         Controls.Add(_seg2Line);
         Controls.Add(_seg1Line);
         Controls.Add(_radiusTrack);
 
+        _styleCombo.Items.AddRange(Enum.GetNames(typeof(JoinStyle)));
+        _styleCombo.SelectedItem = JoinStyle.RoundFillet.ToString();
+
         _radiusTrack.ValueChanged += (_, _) => _canvas.Invalidate();
         _seg1Line.CheckedChanged += (_, _) => _canvas.Invalidate();
         _seg2Line.CheckedChanged += (_, _) => _canvas.Invalidate();
-        _flatCut.CheckedChanged += (_, _) => _canvas.Invalidate();
+        _styleCombo.SelectedIndexChanged += (_, _) => _canvas.Invalidate();
         _canvas.Paint += CanvasOnPaint;
         _canvas.MouseDown += CanvasOnMouseDown;
         _canvas.MouseMove += CanvasOnMouseMove;
@@ -615,7 +671,9 @@ public sealed class MainForm : Form
             : new PathSegment { Kind = SegmentKind.Bezier, P0 = _ctrl[3], P1 = _ctrl[4], P2 = _ctrl[5], P3 = _ctrl[6] };
 
         float r = _radiusTrack.Value;
-        JoinStyle style = _flatCut.Checked ? JoinStyle.FlatCut : JoinStyle.RoundFillet;
+        JoinStyle style = Enum.TryParse<JoinStyle>(_styleCombo.SelectedItem?.ToString(), out var parsedStyle)
+            ? parsedStyle
+            : JoinStyle.RoundFillet;
         var filleted = BezierMath.ApplyFilletForPath(new List<PathSegment> { seg1, seg2 }, r, style, out float effectiveRadius, closed: false);
 
         using var grayPen = new Pen(Color.LightGray, 2);
